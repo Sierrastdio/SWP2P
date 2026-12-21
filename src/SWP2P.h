@@ -75,6 +75,7 @@ class SWP2PBase
     static uint8_t _txData;                    // len==1일 때만 사용 (기존 빠른 경로 그대로 유지)
     static uint8_t _txBuffer[SWP2P_MAX_BURST]; // len>1일 때 사용
     static uint8_t _txLen;
+    static uint8_t _txCrc;
     static uint8_t _txIdx;
     // [속도 개선] 아래 필드들은 _onClkEdge()/_onBusyEdge()(ISR 브릿지) 안에서만 읽고 쓴다.
     // send()/read()/isSending() 등 공개 API나 메인 루프가 동시에 건드리는 일이 없으므로
@@ -98,10 +99,14 @@ class SWP2PBase
     static uint8_t _rxChunkCount;
     static uint8_t _rxLen;     // 이번 프레임에서 받아야 할 총 바이트 수
     static uint8_t _rxByteIdx; // 지금까지 받은 바이트 수
+    static uint8_t _rxCrc;
+    static uint8_t _rxWireCrc;
+    static uint8_t _rxPendingData[SWP2P_MAX_BURST];
 
     static void _fifoPush(uint8_t val, uint8_t srcId); // [발신자 ID 수정]
     static void setupTimer1(unsigned long freq);
     static void stopTimer1();
+    static uint16_t _freqToOcr(unsigned long freq);
 
     // ---- Dynamic Clock Scaling (동적 클럭 가변) ----
     // CLK을 실제로 만드는 건 begin(true, ...)로 초기화된 딱 한 노드의 Timer1(CTC + COM1A0
@@ -111,53 +116,13 @@ class SWP2PBase
     static uint16_t _ocrArb;  // HEADER(슬롯 중재)/ACK 구간용 저속 OCR1A (안전 최우선)
     static uint16_t _ocrData; // DATA(페이로드) 구간용 고속 OCR1A (실측으로 튜닝해서 넣을 값)
 
-    // freq(Hz) -> OCR1A 값 변환. setupTimer1()의 공식과 동일해야 한다(분주비 1 고정 전제).
-    // [버그 수정] OCR1A는 16비트라서 분주비 1 기준 표현 가능한 범위가 있다:
-    //   - 최저 주파수 ≈ F_CPU/(2*65536) (16MHz 기준 약 122Hz) 미만을 넣으면
-    //     (F_CPU/(2*freq))-1 이 65535를 넘어서 uint16_t로 캐스팅될 때 조용히 오버플로우/랩어라운드
-    //     되어 완전히 엉뚱한(훨씬 높은) 주파수가 나간다 - 에러도 안 나고 그냥 틀린 값으로 동작해버림.
-    //   - 반대로 너무 높은 주파수를 넣으면 raw가 0이 되어 -1 시점에 uint16_t 언더플로우(65535)가 난다.
-    // 그래서 여기서 범위를 클램프해 "조용히 틀린 값"이 되는 상황 자체를 차단한다.
-    static inline uint16_t _freqToOcr(unsigned long freq)
-    {
-        if (freq == 0)
-        {
-            freq = 1; // 0 나눗셈 방지
-        }
-        unsigned long raw = F_CPU / (2UL * freq);
-        if (raw < 1UL)
-        {
-            raw = 1UL; // 표현 가능한 최고 주파수 한계 (OCR1A=0)
-        }
-        if (raw > 65536UL)
-        {
-            raw = 65536UL; // 표현 가능한 최저 주파수 한계 (OCR1A=65535, 16MHz 기준 약 122Hz)
-        }
-        return (uint16_t)(raw - 1UL);
-    }
-
-    // HEADER(슬롯 중재) 완료 후 LEN/DATA로 넘어가는 그 순간(=에지 ISR 진입 직후, TCNT1이 막 0으로
-    // 리셋된 시점) 호출한다. TCNT1을 여기서 같이 0으로 리셋해주면
-    // ISR 진입~여기 도달 시간과 무관하게 항상 "지금부터 정확히 새 주기"가 보장된다.
-    static inline void _clkGoFast() __attribute__((always_inline))
-    {
-        if (_isClkMaster)
-        {
-            OCR1A = _ocrData;
-            TCNT1 = 0;
-        }
-    }
-    // DATA가 끝나고 ACK/유휴로 돌아가는 순간, 그리고 버스 idle 리셋 시점에 호출해서 항상
-    // HEADER에 안전한 저속으로 복귀시킨다. (위와 동일한 이유로 TCNT1도 같이 리셋)
-    static inline void _clkGoSlow() __attribute__((always_inline))
-    {
-        if (_isClkMaster)
-        {
-            OCR1A = _ocrArb;
-            TCNT1 = 0;
-        }
-    }
+    static inline void _clkGoFast() __attribute__((always_inline));
+    static inline void _clkGoSlow() __attribute__((always_inline));
 };
+
+// SWP2Pclock.h defines SWP2PBase's Timer1/frequency helpers out of class, so
+// include it only after SWP2PBase is fully declared and before SWP2P uses them.
+#include "SWP2Pclock.h"
 
 template <DataPreset PRESET>
 class SWP2P : public SWP2PBase
@@ -278,6 +243,13 @@ class SWP2P : public SWP2PBase
         _txDestId = d;
         _txLen = len;
         _txIdx = 0;
+        uint16_t crcHeader = ((uint16_t)(d & SWP2P_NODE_MASK) << 7) |
+            ((uint16_t)_nodeId << 1) | (len > 1);
+        _txCrc = _crc8Bits(0, crcHeader, 13);
+        if (len > 1)
+        {
+            _txCrc = _crc8Bits(_txCrc, len - 2, LEN_BITS);
+        }
 
         if (len == 1)
         {
@@ -288,7 +260,12 @@ class SWP2P : public SWP2PBase
             for (uint8_t i = 0; i < len; i++)
             {
                 _txBuffer[i] = buf[i];
+                _txCrc = _crc8Byte(_txCrc, buf[i]);
             }
+        }
+        if (len == 1)
+        {
+            _txCrc = _crc8Byte(_txCrc, buf[0]);
         }
 
         _txState = 1; // TX_PENDING
@@ -468,6 +445,30 @@ class SWP2P : public SWP2PBase
     // 하지만, 지터/노이즈 캔슬러 지연 여유를 감안해 몇 edge 정도는 기다려준다.
     static constexpr uint8_t ACK_WAIT_EDGES = 4;
 
+    // CRC-8/ATM (poly 0x07, init 0, xorout 0), MSB first.
+    static inline uint8_t _crc8Bit(uint8_t crc, bool bit)
+    {
+        bool mix = ((crc & 0x80) != 0) ^ bit;
+        crc <<= 1;
+        if (mix)
+        {
+            crc ^= 0x07;
+        }
+        return crc;
+    }
+    static inline uint8_t _crc8Bits(uint8_t crc, uint16_t value, uint8_t bits)
+    {
+        while (bits--)
+        {
+            crc = _crc8Bit(crc, (value >> bits) & 1);
+        }
+        return crc;
+    }
+    static inline uint8_t _crc8Byte(uint8_t crc, uint8_t value)
+    {
+        return _crc8Bits(crc, value, 8);
+    }
+
     static inline void _finishRxAddress(uint16_t wireHeader)
     {
         uint16_t header = wireHeader >> ADDR_PADDING_BITS;
@@ -495,6 +496,7 @@ class SWP2P : public SWP2PBase
 #endif
         _rxDataByte = 0;
         _rxByteIdx = 0;
+        _rxCrc = _crc8Bits(0, header, ADDR_BITS);
         if (isBurst)
         {
             _rxChunkCount = LEN_CHUNKS;
@@ -649,10 +651,13 @@ class SWP2P : public SWP2PBase
                         // (상대가 실제로 받았는지 전혀 확인 안 함). 데이터 라인은 지금 놓아주되,
                         // BUSY(D3)는 계속 잡고 ACK 대기 상태(7)로 넘어가서 PB0(ACK)이 LOW로
                         // 내려오는지 확인한다.
-                        _frameDataRelease();
-                        _clkGoSlow(); // DATA 끝 -> ACK 대기부터는 다시 저속으로 복귀
-                        _ackWaitCount = ACK_WAIT_EDGES;
-                        _txState = 7; // TX_WAIT_ACK
+                        _txDataReg = _txCrc;
+                        _txDataChunkCount = ARB_CYCLES;
+                        uint8_t crcChunk = (_txDataReg >> TX_SHIFT) & DATA_MASK;
+                        _txDataReg <<= DATA_WIDTH;
+                        _driveFrameChunk(crcChunk);
+                        _txDataChunkCount--;
+                        _txState = 5; // TX_CRC
                     }
                 }
                 else
@@ -662,6 +667,23 @@ class SWP2P : public SWP2PBase
                     dataReg <<= DATA_WIDTH;
                     _driveFrameChunk(chunk);
                     _txDataReg = dataReg;
+                    _txDataChunkCount--;
+                }
+            }
+            else if (_txState == 5)
+            {
+                if (_txDataChunkCount == 0)
+                {
+                    _frameDataRelease();
+                    _clkGoSlow();
+                    _ackWaitCount = ACK_WAIT_EDGES;
+                    _txState = 7;
+                }
+                else
+                {
+                    uint8_t chunk = (_txDataReg >> TX_SHIFT) & DATA_MASK;
+                    _txDataReg <<= DATA_WIDTH;
+                    _driveFrameChunk(chunk);
                     _txDataChunkCount--;
                 }
             }
@@ -711,7 +733,8 @@ class SWP2P : public SWP2PBase
                 uint8_t chunkCnt = _rxChunkCount - 1;
                 if (chunkCnt == 0)
                 {
-                    _fifoPush(dataByte, _rxSrcByte);
+                    _rxPendingData[_rxByteIdx] = dataByte;
+                    _rxCrc = _crc8Byte(_rxCrc, dataByte);
                     _rxByteIdx++;
                     if (_rxByteIdx < _rxLen)
                     {
@@ -720,8 +743,9 @@ class SWP2P : public SWP2PBase
                     }
                     else
                     {
-                        _clkGoSlow(); // DATA 끝 -> ACK부터는 다시 저속으로 복귀
-                        _rxState = 5; // RX_ACK
+                        _rxChunkCount = ARB_CYCLES;
+                        _rxWireCrc = 0;
+                        _rxState = 7; // RX_CRC
                     }
                 }
                 else
@@ -762,6 +786,7 @@ class SWP2P : public SWP2PBase
                 if (_rxChunkCount == 0)
                 {
                     _rxLen = (_rxDataByte >> LEN_PADDING_BITS) + 2;
+                    _rxCrc = _crc8Bits(_rxCrc, _rxDataByte >> LEN_PADDING_BITS, LEN_BITS);
                     if (_rxLen > SWP2P_MAX_BURST)
                     {
                         _rxByteIdx = 0;
@@ -804,6 +829,26 @@ class SWP2P : public SWP2PBase
                 PORTB &= ~(1 << PB0); // 마스크 PB0, bit 0: 0000 0001
                 DDRB |= (1 << PB0);   // 마스크 PB0, bit 0: 0000 0001
                 _rxState = 0;
+            }
+            else if (rxState == 7)
+            {
+                _rxWireCrc = (_rxWireCrc << DATA_WIDTH) | _readDataChunk();
+                if (--_rxChunkCount == 0)
+                {
+                    _clkGoSlow();
+                    if (_rxWireCrc == _rxCrc)
+                    {
+                        for (uint8_t i = 0; i < _rxLen; i++)
+                        {
+                            _fifoPush(_rxPendingData[i], _rxSrcByte);
+                        }
+                        _rxState = 5; // CRC valid: ACK
+                    }
+                    else
+                    {
+                        _rxState = 0; // CRC invalid: keep ACK released
+                    }
+                }
             }
         }
     }

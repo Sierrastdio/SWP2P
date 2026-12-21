@@ -160,9 +160,10 @@ A wider data width carries more bits per clock edge, reducing the number of tran
 1. **HEADER (Slot-based allocation)**: When BUSY returns idle, the slot counter resets to 0. On each CLK rising edge, if `_slotCounter == _nodeId` and BUSY is HIGH, the node asserts BUSY LOW and starts driving the packed header `DEST(6) + SRC(6) + BURST(1)` push-pull. Other nodes observe BUSY going LOW and enter RX state without collision.
 2. **LEN (burst frames only)**: The value `len - 2` is encoded using the minimum bit width required by `SWP2P_MAX_BURST`, padded to whole preset-width chunks, driven push-pull. This step is skipped for single-byte transfers.
 3. **DATA**: 1 byte (single transfer) or `len` bytes (burst) are transmitted in sequence push-pull.
-4. **ACK**: The sender releases the data line(s) but keeps BUSY asserted while it waits a bounded number of clock edges for the addressed receiver to drive ACK low. If the ACK arrives in time, the send is marked successful; otherwise it times out and `isAckFailed()` will report `true` on the next check. Either way, BUSY is released once the wait ends so other nodes can use the bus.
+4. **CRC-8**: One CRC-8/ATM byte (poly `0x07`, init `0x00`, MSB first) follows the payload. CRC covers the 13-bit packed header, meaningful LEN bits when present, and all payload bytes.
+5. **ACK**: After CRC, the sender releases data lines but keeps BUSY asserted. The addressed receiver stores payload bytes in its FIFO and drives ACK low only when CRC matches. On mismatch it leaves ACK released, so the sender times out and `isAckFailed()` reports failure.
 
-Receiving nodes only capture packets addressed to them (or broadcast packets) into the FIFO, and only the addressed receiver drives ACK; other packets/nodes are tracked for line-state purposes only and otherwise ignored.
+Receiving nodes temporarily buffer payload bytes and capture addressed or broadcast packets into the FIFO only after CRC validation. Only the addressed receiver drives ACK; the ACK pin remains open-drain.
 
 ## Design Constraints / Notes
 
@@ -170,12 +171,14 @@ Receiving nodes only capture packets addressed to them (or broadcast packets) in
 - Node IDs are limited to 0–62; 63 (`SWP2P_BROADCAST`) is reserved for broadcast. The 13-bit packed header takes 13 clocks at W1, 7 at W2, 4 at W4, and 2 at W8. Compared with the old 16-bit header, W1 saves 3 clocks and W2 saves 1; W4 and W8 use the same number of whole chunks.
 - `SWP2P_MAX_BURST` is limited to 255 by the 8-bit API length. The LEN field width is derived at compile time; increasing the limit also increases required LEN bits and TX buffer RAM. `SWP2PBuffer<CAP>` with `CAP > SWP2P_MAX_BURST` fails at compile time and is not split automatically.
 - This packed-header/LEN format is not wire-compatible with older releases; every node on a bus must use the same format.
+- CRC-8 adds one byte to every frame. CRC mismatch uses the existing ACK timeout path and is not distinguished from a missing receiver by the sender API.
 - The maximum usable clock frequency depends on your environment (pull-up resistor values, wiring, WIDTH setting); measuring and tuning it empirically is recommended.
 
 ## File Overview
 
 - `SWP2P.h` — `SWP2PBase` (shared static state) + `SWP2P<DataPreset>` template class (compile-time specialization per pin configuration) + `SWP2P_BIND_ISRS` macro
 - `SWP2P.cpp` — static member definitions, Timer1 setup/teardown, shared FIFO push logic
+- `SWP2Pclock.h` — frequency-to-Timer1 conversion, Timer1 setup/teardown, and runtime clock-speed switching
 - `SWP2PBuffer.h` — user-friendly buffer template class for accumulating data bit-by-bit or byte-by-byte
 
 
@@ -360,4 +363,5 @@ node.buffFree(buf, 2);
 
 - `SWP2P.h` — `SWP2PBase`(공통 static 상태) + `SWP2P<DataPreset>` 템플릿 클래스(핀 구성별 컴파일타임 특수화) + `SWP2P_BIND_ISRS` 매크로
 - `SWP2P.cpp` — static 멤버 정의, Timer1 설정/정지, 공용 FIFO push 로직
+- `SWP2Pclock.h` — 주파수 변환, Timer1 설정/정지, 통신 중 클럭 속도 전환
 - `SWP2PBuffer.h` — 비트/바이트 단위로 데이터를 모으는 사용자 친화 버퍼 템플릿 클래스
