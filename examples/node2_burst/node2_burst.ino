@@ -32,7 +32,8 @@ void loop() {
         if (receivedLen > 0) {
             uint8_t srcId = rxSrcBuffer[0];
 
-            Serial.print(F("[RX Data Received] From Sender (ID: 0x"));
+            // readBytes() returns only payload from frames whose CRC-8 passed.
+            Serial.print(F("[RX CRC OK] From Sender (ID: 0x"));
             if (srcId < 0x10) Serial.print(F("0"));
             Serial.print(srcId, HEX);
             Serial.print(F(") -> Hex: "));

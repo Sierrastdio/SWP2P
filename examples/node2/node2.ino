@@ -33,7 +33,8 @@ void loop() {
 
         if (p2p.read(rxData, source_Id)) {
 
-            Serial.print(F("[RX] Got Data from Node 0x"));
+            // read() only returns bytes committed after the frame CRC-8 passed.
+            Serial.print(F("[RX CRC OK] Got Data from Node 0x"));
             if (source_Id < 0x10) Serial.print(F("0"));
             Serial.print(source_Id, HEX);
             Serial.print(F(" -> 0x"));

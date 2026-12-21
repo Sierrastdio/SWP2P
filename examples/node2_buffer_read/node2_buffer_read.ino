@@ -49,7 +49,8 @@ void loop() {
             // 모든 패킷 바이트의 발신자 ID는 동일하므로 첫 번째 바이트의 발신자 ID를 출력[cite: 2]
             uint8_t srcId = rxSrcBuffer[0];
 
-            Serial.print(F("[RX Data Received] From Sender (ID: 0x"));
+            // readBytes() returns only payload from frames whose CRC-8 passed.
+            Serial.print(F("[RX CRC OK] From Sender (ID: 0x"));
             if (srcId < 0x10) Serial.print(F("0"));
             Serial.print(srcId, HEX);
             Serial.print(F(") -> Hex: "));

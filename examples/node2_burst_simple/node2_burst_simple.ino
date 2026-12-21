@@ -35,7 +35,8 @@ void loop() {
         if (receivedLen > 0) {
             uint8_t srcId = rxSrcBuffer[0];
 
-            Serial.print(F("[RX Burst] Received "));
+            // The library adds bytes to the FIFO only after validating the full-frame CRC-8.
+            Serial.print(F("[RX CRC OK - Burst] Received "));
             Serial.print(receivedLen);
             Serial.print(F(" Bytes from Node 0x"));
             if (srcId < 0x10) Serial.print(F("0"));
