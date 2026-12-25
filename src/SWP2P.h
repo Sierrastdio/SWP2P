@@ -21,8 +21,8 @@
 #include <avr/io.h>
 #include <avr/interrupt.h>
 #include <util/atomic.h>
-#include "SWP2PBuffer.h"
-#include "SWP2PPreset.h" // DataPreset enum, 프리셋별 핀 조작(_driveFrameChunk 등), WIDTH 관련 상수는 전부 여기로 이동됨
+#include "SWP2Pbuffer.h"
+#include "SWP2Ppreset.h" // DataPreset enum, 프리셋별 핀 조작(_driveFrameChunk 등), WIDTH 관련 상수는 전부 여기로 이동됨
 
 #define SWP2P_FIFO_DEPTH 16
 #define SWP2P_MAX_BURST  16 // TX buffer capacity; LEN width is derived at compile time (1..255).
@@ -55,7 +55,7 @@
 
 // ---- Tx/Rx 상태 번호 ----
 // Tx: 0 IDLE, 1 PENDING, 2 HEADER, 3 LEN, 4 DATA, 7 WAIT_ACK
-// Rx: 0 IDLE/filtered, 1 packed header, 3 LEN, 4 addressed DATA, 5 ACK, 6 clock-master discard
+// Rx: 0 IDLE/filtered, 1 packed header, 3 LEN, 4 addressed DATA, 6 clock-master discard, 8 CRC pending
 
 class SWP2PBase
 {
@@ -66,6 +66,13 @@ class SWP2PBase
     static volatile uint8_t _rxHead;
     static volatile uint8_t _rxTail;
     static volatile uint8_t _rxCount;
+    // CRC-invalid payloads are kept separately for diagnostics. Queue identity
+    // carries the CRC result, so no per-byte CRC status field is needed.
+    static volatile uint8_t _rxBadFifo[SWP2P_FIFO_DEPTH];
+    static volatile uint8_t _rxBadSrcFifo[SWP2P_FIFO_DEPTH];
+    static volatile uint8_t _rxBadHead;
+    static volatile uint8_t _rxBadTail;
+    static volatile uint8_t _rxBadCount;
 
 // _txState/_rxState는 SRAM 대신 GPIOR1/GPIOR2에 직접 상주시킨다.
 #define _txState GPIOR1
@@ -97,13 +104,15 @@ class SWP2PBase
     static uint8_t _rxSrcByte;
     static uint8_t _rxDataByte; // data byte or packed LEN accumulator
     static uint8_t _rxChunkCount;
-    static uint8_t _rxLen;     // 이번 프레임에서 받아야 할 총 바이트 수
-    static uint8_t _rxByteIdx; // 지금까지 받은 바이트 수
-    static uint8_t _rxCrc;
-    static uint8_t _rxWireCrc;
-    static uint8_t _rxPendingData[SWP2P_MAX_BURST];
+    static volatile uint8_t _rxLen; // 이번 프레임에서 받아야 할 총 바이트 수
+    static uint8_t _rxByteIdx;      // 지금까지 받은 바이트 수
+    static volatile uint8_t _rxWireCrc;
+    static volatile uint16_t _rxFrameHeader;
+    static volatile uint8_t _rxFrameSrc;
+    static volatile uint8_t _rxPendingData[SWP2P_MAX_BURST];
 
     static void _fifoPush(uint8_t val, uint8_t srcId); // [발신자 ID 수정]
+    static void _fifoPushBad(uint8_t val, uint8_t srcId);
     static void setupTimer1(unsigned long freq);
     static void stopTimer1();
     static uint16_t _freqToOcr(unsigned long freq);
@@ -323,13 +332,22 @@ class SWP2P : public SWP2PBase
 
     bool available()
     {
+        _processPendingRx();
         return _rxCount > 0;
+    }
+
+    // CRC-invalid payloads are available here. They were not acknowledged.
+    bool badAvailable()
+    {
+        _processPendingRx();
+        return _rxBadCount > 0;
     }
 
     // [발신자 ID 수정] data뿐 아니라 srcId도 반드시 같이 받아야 하도록 시그니처 자체를 강제함.
     // 큐가 비어있으면 false를 반환하고 data/srcId는 건드리지 않는다.
     bool read(uint8_t &data, uint8_t &srcId)
     {
+        _processPendingRx();
         if (_rxCount == 0)
         {
             return false;
@@ -344,6 +362,24 @@ class SWP2P : public SWP2PBase
             _rxCount--;
         }
 
+        return true;
+    }
+
+    bool readBad(uint8_t &data, uint8_t &srcId)
+    {
+        _processPendingRx();
+        if (_rxBadCount == 0)
+        {
+            return false;
+        }
+
+        data = _rxBadFifo[_rxBadTail];
+        srcId = _rxBadSrcFifo[_rxBadTail];
+        _rxBadTail = (_rxBadTail + 1) & (SWP2P_FIFO_DEPTH - 1);
+        ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+        {
+            _rxBadCount--;
+        }
         return true;
     }
 
@@ -362,6 +398,7 @@ class SWP2P : public SWP2PBase
 
     bool peek(uint8_t &data, uint8_t &srcId)
     {
+        _processPendingRx();
         if (_rxCount == 0)
         {
             return false;
@@ -378,6 +415,9 @@ class SWP2P : public SWP2PBase
             _rxHead = 0;
             _rxTail = 0;
             _rxCount = 0;
+            _rxBadHead = 0;
+            _rxBadTail = 0;
+            _rxBadCount = 0;
         }
     }
 
@@ -440,10 +480,9 @@ class SWP2P : public SWP2PBase
     static constexpr uint8_t ADDR_CHUNKS = FrameTraits::ADDR_CHUNKS;
     static constexpr uint8_t ADDR_PADDING_BITS = FrameTraits::ADDR_PADDING_BITS;
 
-    // [버그4 수정] ACK 대기 타임아웃 (falling edge 기준 카운트). 수신측은 RX_DATA 마지막 청크를
-    // 읽는 바로 그 순간(같은 클럭 사이클)에 곧장 PB0을 LOW로 구동하므로 이론상 거의 즉시 보여야
-    // 하지만, 지터/노이즈 캔슬러 지연 여유를 감안해 몇 edge 정도는 기다려준다.
-    static constexpr uint8_t ACK_WAIT_EDGES = 4;
+    // ACK 대기 시간. 수신기는 완성된 프레임 CRC를 메인 루프에서 계산하므로
+    // 기존보다 넉넉한 에지 수를 허용한다.
+    static constexpr uint8_t ACK_WAIT_EDGES = 32;
 
     // CRC-8/ATM (poly 0x07, init 0, xorout 0), MSB first.
     static inline uint8_t _crc8Bit(uint8_t crc, bool bit)
@@ -467,6 +506,51 @@ class SWP2P : public SWP2PBase
     static inline uint8_t _crc8Byte(uint8_t crc, uint8_t value)
     {
         return _crc8Bits(crc, value, 8);
+    }
+
+    // Deferred to loop context so CRC calculation does not extend a clock-edge ISR.
+    static void _processPendingRx()
+    {
+        if (_rxState != 8)
+        {
+            return;
+        }
+
+        uint16_t header = _rxFrameHeader;
+        uint8_t len = _rxLen;
+        uint8_t source = _rxFrameSrc;
+        uint8_t wireCrc = _rxWireCrc;
+
+        uint8_t crc = _crc8Bits(0, header, FrameTraits::ADDR_BITS);
+        if (len > 1)
+        {
+            crc = _crc8Bits(crc, len - 2, LEN_BITS);
+        }
+        for (uint8_t i = 0; i < len; i++)
+        {
+            crc = _crc8Byte(crc, _rxPendingData[i]);
+        }
+
+        bool crcOk = crc == wireCrc;
+        bool senderStillWaiting = _rxState == 8;
+        for (uint8_t i = 0; i < len; i++)
+        {
+            if (crcOk)
+            {
+                _fifoPush(_rxPendingData[i], source);
+            }
+            else
+            {
+                _fifoPushBad(_rxPendingData[i], source);
+            }
+        }
+
+        _rxState = 0;
+        if (crcOk && senderStillWaiting && (PIND & (1 << PD3)) == 0)
+        {
+            PORTB &= ~(1 << PB0);
+            DDRB |= (1 << PB0);
+        }
     }
 
     static inline void _finishRxAddress(uint16_t wireHeader)
@@ -496,7 +580,8 @@ class SWP2P : public SWP2PBase
 #endif
         _rxDataByte = 0;
         _rxByteIdx = 0;
-        _rxCrc = _crc8Bits(0, header, ADDR_BITS);
+        _rxFrameHeader = header;
+        _rxFrameSrc = _rxSrcByte;
         if (isBurst)
         {
             _rxChunkCount = LEN_CHUNKS;
@@ -734,7 +819,6 @@ class SWP2P : public SWP2PBase
                 if (chunkCnt == 0)
                 {
                     _rxPendingData[_rxByteIdx] = dataByte;
-                    _rxCrc = _crc8Byte(_rxCrc, dataByte);
                     _rxByteIdx++;
                     if (_rxByteIdx < _rxLen)
                     {
@@ -786,7 +870,6 @@ class SWP2P : public SWP2PBase
                 if (_rxChunkCount == 0)
                 {
                     _rxLen = (_rxDataByte >> LEN_PADDING_BITS) + 2;
-                    _rxCrc = _crc8Bits(_rxCrc, _rxDataByte >> LEN_PADDING_BITS, LEN_BITS);
                     if (_rxLen > SWP2P_MAX_BURST)
                     {
                         _rxByteIdx = 0;
@@ -836,18 +919,7 @@ class SWP2P : public SWP2PBase
                 if (--_rxChunkCount == 0)
                 {
                     _clkGoSlow();
-                    if (_rxWireCrc == _rxCrc)
-                    {
-                        for (uint8_t i = 0; i < _rxLen; i++)
-                        {
-                            _fifoPush(_rxPendingData[i], _rxSrcByte);
-                        }
-                        _rxState = 5; // CRC valid: ACK
-                    }
-                    else
-                    {
-                        _rxState = 0; // CRC invalid: keep ACK released
-                    }
+                    _rxState = 8; // CRC pending: receive API validates outside the ISR
                 }
             }
         }

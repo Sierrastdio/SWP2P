@@ -24,6 +24,11 @@ volatile uint8_t SWP2PBase::_rxSrcFifo[SWP2P_FIFO_DEPTH]; // [발신자 ID 수�
 volatile uint8_t SWP2PBase::_rxHead = 0;
 volatile uint8_t SWP2PBase::_rxTail = 0;
 volatile uint8_t SWP2PBase::_rxCount = 0;
+volatile uint8_t SWP2PBase::_rxBadFifo[SWP2P_FIFO_DEPTH];
+volatile uint8_t SWP2PBase::_rxBadSrcFifo[SWP2P_FIFO_DEPTH];
+volatile uint8_t SWP2PBase::_rxBadHead = 0;
+volatile uint8_t SWP2PBase::_rxBadTail = 0;
+volatile uint8_t SWP2PBase::_rxBadCount = 0;
 
 // _txState -> GPIOR1, _rxState -> GPIOR2 (SWP2P.h의 #define 참고, 별도 정의 불필요)
 uint8_t SWP2PBase::_txDestId = 0;
@@ -53,11 +58,12 @@ uint8_t SWP2PBase::_rxAddrByte = 0;
 uint8_t SWP2PBase::_rxSrcByte = 0;
 uint8_t SWP2PBase::_rxDataByte = 0;
 uint8_t SWP2PBase::_rxChunkCount = 0;
-uint8_t SWP2PBase::_rxLen = 0;
+volatile uint8_t SWP2PBase::_rxLen = 0;
 uint8_t SWP2PBase::_rxByteIdx = 0;
-uint8_t SWP2PBase::_rxCrc = 0;
-uint8_t SWP2PBase::_rxWireCrc = 0;
-uint8_t SWP2PBase::_rxPendingData[SWP2P_MAX_BURST];
+volatile uint8_t SWP2PBase::_rxWireCrc = 0;
+volatile uint16_t SWP2PBase::_rxFrameHeader = 0;
+volatile uint8_t SWP2PBase::_rxFrameSrc = 0;
+volatile uint8_t SWP2PBase::_rxPendingData[SWP2P_MAX_BURST];
 
 void SWP2PBase::_fifoPush(uint8_t val, uint8_t srcId)
 { // [발신자 ID 수정]
@@ -72,6 +78,18 @@ void SWP2PBase::_fifoPush(uint8_t val, uint8_t srcId)
     // 0000 1111 마스킹을 통해 인덱스가 15를 초과하면 자동으로 0으로 순환(Circular Queue)
     _rxHead = (_rxHead + 1) & (SWP2P_FIFO_DEPTH - 1);
     _rxCount++;
+}
+
+void SWP2PBase::_fifoPushBad(uint8_t val, uint8_t srcId)
+{
+    if (_rxBadCount >= SWP2P_FIFO_DEPTH)
+    {
+        return;
+    }
+    _rxBadFifo[_rxBadHead] = val;
+    _rxBadSrcFifo[_rxBadHead] = srcId;
+    _rxBadHead = (_rxBadHead + 1) & (SWP2P_FIFO_DEPTH - 1);
+    _rxBadCount++;
 }
 
 // ---- ISR 정의는 더 이상 여기 없음 ----

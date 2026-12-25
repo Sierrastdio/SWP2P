@@ -7,17 +7,17 @@
 
 #include <Arduino.h>
 #include "SWP2P.h"
-#include "SWP2PBuffer.h"
 
 
 SWP2P<PRESET_W4_D4_D7> p2p(0x01);
-SWP2P_BIND_ISRS(PRESET_W4_D4_D7);   // must be same as node's PRESET
+SWP2P_BIND_ISRS(PRESET_W4_D4_D7); // must be same as node's PRESET
 
 // create buffer to hold burst data (16 bytes)
 SWP2PBuffer<16> myBuf;
 bool waitingAck = false;
 
-void setup() {
+void setup()
+{
     Serial.begin(115200);
 
     // Start as CLK Master node
@@ -28,23 +28,30 @@ void setup() {
     Serial.println(F("[Node 1] SWP2P 4-Bit Burst Sender Initialized (D4~D7)"));
 }
 
-void loop() {
+void loop()
+{
     static unsigned long lastTxTime = 0;
 
     // send burst data every 2 seconds
-    if (millis() - lastTxTime >= 2000) {
+    if (millis() - lastTxTime >= 2000)
+    {
         lastTxTime = millis();
 
-        if (!p2p.isSending() && !p2p.isBusy()) {
+        if (!p2p.isSending() && !p2p.isBusy())
+        {
 
             // 1. buffer reset
             p2p.buffFree(myBuf);
 
             // 2. bit input example (8bit = 1byte: 0b11001100 = 0xCC)
-            p2p.buff(myBuf, 1); p2p.buff(myBuf, 1);
-            p2p.buff(myBuf, 0); p2p.buff(myBuf, 0);
-            p2p.buff(myBuf, 1); p2p.buff(myBuf, 1);
-            p2p.buff(myBuf, 0); p2p.buff(myBuf, 0);
+            p2p.buff(myBuf, 1);
+            p2p.buff(myBuf, 1);
+            p2p.buff(myBuf, 0);
+            p2p.buff(myBuf, 0);
+            p2p.buff(myBuf, 1);
+            p2p.buff(myBuf, 1);
+            p2p.buff(myBuf, 0);
+            p2p.buff(myBuf, 0);
 
             // 3. byte input example
             p2p.buff(myBuf, 0xA5, true);
@@ -61,22 +68,29 @@ void loop() {
             // 5. send entire buffer to node 2 (0x02) via burst
             bool ok = p2p.sendBurst(0x02, myBuf);
 
-            if (ok) {
+            if (ok)
+            {
                 Serial.println(F("4-Bit Burst packet queued successfully!"));
                 waitingAck = true;
-            } else {
+            }
+            else
+            {
                 Serial.println(F("Failed to send burst packet."));
             }
         }
     }
 
     // check ACK result after transmission complete
-    if (waitingAck && !p2p.isSending()) {
+    if (waitingAck && !p2p.isSending())
+    {
         waitingAck = false;
 
-        if (p2p.isAckFailed()) {
+        if (p2p.isAckFailed())
+        {
             Serial.println(F("[ACK Result] ACK Failed (Timeout / No response)"));
-        } else {
+        }
+        else
+        {
             Serial.println(F("[ACK Result] ACK Received Successfully!"));
         }
     }
