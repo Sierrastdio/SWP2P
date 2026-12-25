@@ -1,6 +1,6 @@
 # SWP2P (Software Peer-to-Peer)
 
-A masterless peer-to-peer communication library for AVR (Arduino) nodes.
+A masterless peer-to-peer bus communication library for ATmega328P(Arduino) nodes.
 Unlike SPI/I2C/CAN, where slave-to-slave traffic has to be relayed through a master,
 SWP2P lets nodes talk to each other directly, without any node acting as a bus master.
 
@@ -187,7 +187,7 @@ Receiving nodes temporarily buffer payload bytes and capture addressed or broadc
 
 # SWP2P (Software Peer-to-Peer)
 
-AVR(아두이노) 기반 마스터 없는 대등(peer-to-peer) 노드 간 통신 라이브러리입니다.
+AVR(아두이노) 기반 마스터 없는 대등(peer-to-peer) 노드 간 버스 통신 라이브러리입니다.
 SPI/I2C/CAN처럼 마스터를 거쳐 슬레이브 ↔ 슬레이브 통신을 중계하는 오버헤드 없이,
 노드끼리 직접 통신하는 것을 목표로 합니다.
 
