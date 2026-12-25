@@ -21,41 +21,18 @@
 #include <avr/io.h>
 #include <avr/interrupt.h>
 #include <util/atomic.h>
-#include "SWP2Pbuffer.h"
+#include "SWP2Pconfig.h"
 #include "SWP2Ppreset.h" // DataPreset enum, 프리셋별 핀 조작(_driveFrameChunk 등), WIDTH 관련 상수는 전부 여기로 이동됨
 
-#define SWP2P_FIFO_DEPTH 16
-#define SWP2P_MAX_BURST  16 // TX buffer capacity; LEN width is derived at compile time (1..255).
-                            // RAM 절약 위해 우선 16으로 제한 (필요시 늘리면 됨).
-#define SWP2P_MAX_SLOTS  63 // 슬롯 중재 최대 슬롯 수 (최대 노드 ID와 동일: 0~62)
-
-// 라운드로빈 공정성 옵션 (0: 고정 ID 슬롯 우선순위, 1: 직전 송신 노드 다음 노드부터 슬롯 시작)
-#ifndef SWP2P_ROUND_ROBIN
-#define SWP2P_ROUND_ROBIN 0
-#endif
-
-// ---- 주소 인코딩 ----
-// Wire header is DEST(6), SRC(6), BURST(1), MSB first; IDs 0..62, 63 broadcast.
-// SWP2P_BURST_BIT is an internal marker in _txDestId, not a wire-byte bit.
-#define SWP2P_NODE_MASK 0x3F // 0011 1111
-#define SWP2P_BURST_BIT 0x80
-#define SWP2P_BROADCAST 0x3F // 0011 1111
-
-#define FLAG_IS_SENDING   0
-#define FLAG_IS_BUSY      1
-#define FLAG_IS_MY_PACKET 3
-#define FLAG_ACK_FAILED   5 // 직전 송신이 ACK를 못 받고 타임아웃됐는지 (isAckFailed()로 조회)
-
-// GPIOR0 플래그 비트 연산 추적 주석 추가
-#define SET_FLAG(b) (GPIOR0 |= (1 << (b)))  // 플래그 비트 b 마스크: 0000 0001 << b
-#define CLR_FLAG(b) (GPIOR0 &= ~(1 << (b))) // 플래그 비트 b 마스크: 0000 0001 << b
-#define GET_FLAG(b) (GPIOR0 & (1 << (b)))   // 플래그 비트 b 마스크: 0000 0001 << b
 
 // DataPreset enum 및 Arduino 핀아웃 관련 내용은 SWP2PPreset.h로 이동됨
 
 // ---- Tx/Rx 상태 번호 ----
 // Tx: 0 IDLE, 1 PENDING, 2 HEADER, 3 LEN, 4 DATA, 7 WAIT_ACK
 // Rx: 0 IDLE/filtered, 1 packed header, 3 LEN, 4 addressed DATA, 6 clock-master discard, 8 CRC pending
+
+template <uint8_t CAP>
+class SWP2PBuffer;
 
 class SWP2PBase
 {
@@ -98,6 +75,7 @@ class SWP2PBase
 #if SWP2P_ROUND_ROBIN
     static uint8_t _slotBase;     // 라운드로빈 슬롯 시작 오프셋
     static uint8_t _lastSenderId; // 직전 프레임 송신자 ID
+
 #endif
 
     static uint8_t _rxAddrByte; // high byte of the packed 13-bit arbitration header
@@ -129,10 +107,6 @@ class SWP2PBase
     static inline void _clkGoSlow() __attribute__((always_inline));
 };
 
-// SWP2Pclock.h defines SWP2PBase's Timer1/frequency helpers out of class, so
-// include it only after SWP2PBase is fully declared and before SWP2P uses them.
-#include "SWP2Pclock.h"
-
 template <DataPreset PRESET>
 class SWP2P : public SWP2PBase
 {
@@ -149,296 +123,34 @@ class SWP2P : public SWP2PBase
         }
     }
 
-    // dataFreq를 생략하면(0) clkFreq와 동일하게 취급되어 기존과 완전히 동일하게 동작한다
-    // (=동적 클럭 기능을 켜지 않은 기존 사용자 코드는 아무 영향 없음).
-    // dataFreq를 지정하면: HEADER/ACK 구간은 clkFreq(저속, 안전 우선), DATA(페이로드) 구간만
-    // dataFreq(고속)로 잠깐 가속했다가 ACK 대기에 들어가는 순간 다시 clkFreq로 돌아온다.
-    // dataFreq 값은 "이론상 최댓값"이 아니라 실측으로 정해야 한다 - 이 버스에 붙은 노드 중
-    // 가장 느린 노드(WIDTH가 넓을수록, ISR이 무거울수록 느림)가 감내 못하면 에지를 놓쳐
-    // 프레임이 깨진다. CRC 없이 속도를 올리면 깨진 데이터도 조용히 통과할 수 있으니 주의.
-    void begin(bool clkIsOutput, unsigned long clkFreq = 100000UL, unsigned long dataFreq = 0)
-    {
-        GPIOR0 = 0;
-        _txState = 0; // GPIOR1
-        _rxState = 0; // GPIOR2
+    void begin(bool clkIsOutput, unsigned long clkFreq = 100000UL, unsigned long dataFreq = 0);
 
-        _isClkMaster = clkIsOutput;
-        _ocrArb = _freqToOcr(clkFreq);
-        _ocrData = _freqToOcr(dataFreq != 0 ? dataFreq : clkFreq);
-
-        // PD2 입력 설정: DDRD &= ~(1 << PD2)
-        DDRD &= ~(1 << PD2); // PD2, bit 2: 0000 0100
-        // PD2 풀업 해제: PORTD &= ~(1 << PD2)
-        PORTD &= ~(1 << PD2); // PD2, bit 2: 0000 0100
-
-        PORTD &= ~(1 << PD3); // 마스크 PD3, bit 3: 0000 1000; D3 출력 0
-        DDRD &= ~(1 << PD3);  // 마스크 PD3, bit 3: 0000 1000; D3 입력 설정
-        PORTB &= ~(1 << PB0); // 마스크 PB0, bit 0: 0000 0001; PB0 출력 0
-        DDRB &= ~(1 << PB0);  // 마스크 PB0, bit 0: 0000 0001; PB0 입력 설정
-
-        _frameDataRelease();
-
-        _slotCounter = 0;
-#if SWP2P_ROUND_ROBIN
-        _slotBase = 0;
-        _lastSenderId = 0;
-#endif
-
-        if (clkIsOutput)
-        {
-            // 안전 가드: D9(PB1)를 데이터 핀으로 사용하는 프리셋은 Timer1 OC1A(PB1) 출력과
-            // 핀이 겹치므로 CLK 마스터로 동작할 수 없음 (슬레이브 begin(false)로만 사용 가능)
-            // PRESET은 템플릿 상수라 최적화 시 상수 조건으로 접힌다. if constexpr는
-            // Arduino AVR 기본 gnu++11 설정에서 컴파일되지 않으므로 일반 if를 사용한다.
-            if (PRESET == PRESET_W1_D9 || PRESET == PRESET_W2_D9_D10 || PRESET == PRESET_W4_D9_D12)
-            {
-                return;
-            }
-            DDRB |= (1 << PB1); // 마스크 PB1, bit 1: 0000 0010; PB1 출력 설정
-            setupTimer1(clkFreq);
-        }
-        else
-        {
-            TCCR1A = 0;           // 초기화 마스크: 0000 0000
-            TCCR1B = (1 << CS10); // CS10, bit 0: 0000 0001 (Timer1 분주비 1 설정)
-        }
-
-        // TCCR1B: 노이즈 캔슬러(ICNC1) 및 엣지 세팅
-        TCCR1B |= (1 << ICNC1); // ICNC1, bit 7: 1000 0000 (노이즈 캔슬러 ON)
-        TCCR1B |= (1 << ICES1); // ICES1, bit 6: 0100 0000 (Rising Edge 캡처)
-        TIMSK1 |= (1 << ICIE1); // ICIE1, bit 5: 0010 0000 (Capture 인터럽트 ON)
-
-        // EICRA: INT0 설정 (ISC01, ISC00 비트)
-        EICRA &= ~((1 << ISC01) | (1 << ISC00)); // ISC01: 0000 0010, ISC00: 0000 0001; 함께 0000 0011 (INT0 초기화)
-        EICRA |= (1 << ISC00);                   // ISC00, bit 0: 0000 0001 (INT0 Logical Change)
-        EIMSK |= (1 << INT0);                    // INT0, bit 0: 0000 0001 (INT0 Enable)
-
-        // EICRA: INT1 설정 (ISC11, ISC10 비트)
-        // 주의: Low Level(00)로 두면 D3(BUSY)가 LOW인 "동안"만 인터럽트가 걸리고, HIGH로
-        // 복귀하는 상승 엣지(=버스 idle 전환)를 감지할 방법이 없다. _onBusyEdge()의
-        // idle 분기(FLAG_IS_BUSY를 푸는 유일한 지점)가 바로 그 상승 엣지에서 실행돼야
-        // 하므로, Any Logical Change(01)로 바꿔서 양쪽 엣지를 모두 잡아야 한다.
-        // (이게 없으면 최초 1회 통신 후 FLAG_IS_BUSY가 영구히 안 풀림 -> 이후 전송 전부 조용히 무시됨)
-        EICRA &= ~((1 << ISC11) | (1 << ISC10)); // ISC11: 0000 1000, ISC10: 0000 0100; 함께 0000 1100 (INT1 초기화)
-        EICRA |= (1 << ISC10);                   // ISC10, bit 2: 0000 0100 (INT1 Any Logical Change)
-        EIMSK |= (1 << INT1);                    // INT1, bit 1: 0000 0010 (INT1 Enable)
-
-        sei();
-    }
-
-    bool send(uint8_t destId, uint8_t data)
-    {
-        return sendBurst(destId, &data, 1);
-    }
-
-    bool sendBurst(uint8_t destId, const uint8_t *buf, uint8_t len)
-    {
-        if (buf == nullptr || len == 0 || len > SWP2P_MAX_BURST)
-        {
-            return false;
-        }
-
-        if (GET_FLAG(FLAG_IS_SENDING) || GET_FLAG(FLAG_IS_BUSY))
-        {
-            return false;
-        }
-
-        uint8_t d = destId & SWP2P_NODE_MASK; // [xxxx xxxx] & [0111 1111] => [0xxx xxxx]
-
-        if (len > 1)
-        {
-            d |= SWP2P_BURST_BIT; // [0xxx xxxx] |= [1000 0000] => [1xxx xxxx] (Burst 비트 Set)
-        }
-        _txDestId = d;
-        _txLen = len;
-        _txIdx = 0;
-        uint16_t crcHeader = ((uint16_t)(d & SWP2P_NODE_MASK) << 7) |
-            ((uint16_t)_nodeId << 1) | (len > 1);
-        _txCrc = _crc8Bits(0, crcHeader, 13);
-        if (len > 1)
-        {
-            _txCrc = _crc8Bits(_txCrc, len - 2, LEN_BITS);
-        }
-
-        if (len == 1)
-        {
-            _txData = buf[0];
-        }
-        else
-        {
-            for (uint8_t i = 0; i < len; i++)
-            {
-                _txBuffer[i] = buf[i];
-                _txCrc = _crc8Byte(_txCrc, buf[i]);
-            }
-        }
-        if (len == 1)
-        {
-            _txCrc = _crc8Byte(_txCrc, buf[0]);
-        }
-
-        _txState = 1; // TX_PENDING
-        SET_FLAG(FLAG_IS_SENDING);
-
-        return true;
-    }
+    bool send(uint8_t destId, uint8_t data);
+    bool sendBurst(uint8_t destId, const uint8_t *buf, uint8_t len);
 
     template <uint8_t CAP>
-    bool buff(SWP2PBuffer<CAP> &buf, bool bit)
-    {
-        return buf.pushBit(bit);
-    }
-
+    bool buff(SWP2PBuffer<CAP> &buf, bool bit);
     template <uint8_t CAP>
-    bool buff(SWP2PBuffer<CAP> &buf, uint8_t byteVal, bool /*asByte*/)
-    {
-        return buf.pushByte(byteVal);
-    }
-
+    bool buff(SWP2PBuffer<CAP> &buf, uint8_t byteVal, bool asByte);
     template <uint8_t CAP>
-    void buffFree(SWP2PBuffer<CAP> &buf)
-    {
-        buf.clearAll();
-    }
-
+    void buffFree(SWP2PBuffer<CAP> &buf);
     template <uint8_t CAP>
-    void buffFree(SWP2PBuffer<CAP> &buf, uint8_t idx)
-    {
-        buf.clearBuffer(idx);
-    }
-
+    void buffFree(SWP2PBuffer<CAP> &buf, uint8_t idx);
     template <uint8_t CAP>
-    bool sendBurst(uint8_t destId, SWP2PBuffer<CAP> &buf)
-    {
-        static_assert(CAP <= SWP2P_MAX_BURST,
-            "SWP2PBuffer CAP exceeds SWP2P_MAX_BURST - reduce CAP or increase SWP2P_MAX_BURST");
-
-        return sendBurst(destId, buf.data, buf.len());
-    }
-
+    bool sendBurst(uint8_t destId, SWP2PBuffer<CAP> &buf);
     template <uint8_t CAP>
-    bool sendBurst(uint8_t destId, SWP2PBuffer<CAP> &buf, uint8_t offset, uint8_t len)
-    {
-        static_assert(CAP <= SWP2P_MAX_BURST,
-            "SWP2PBuffer CAP exceeds SWP2P_MAX_BURST - reduce CAP or increase SWP2P_MAX_BURST");
+    bool sendBurst(uint8_t destId, SWP2PBuffer<CAP> &buf, uint8_t offset, uint8_t len);
 
-        if ((uint16_t)offset + len > buf.len())
-        {
-            return false;
-        }
-
-        return sendBurst(destId, buf.data + offset, len);
-    }
-
-    bool available()
-    {
-        _processPendingRx();
-        return _rxCount > 0;
-    }
-
-    // CRC-invalid payloads are available here. They were not acknowledged.
-    bool badAvailable()
-    {
-        _processPendingRx();
-        return _rxBadCount > 0;
-    }
-
-    // [발신자 ID 수정] data뿐 아니라 srcId도 반드시 같이 받아야 하도록 시그니처 자체를 강제함.
-    // 큐가 비어있으면 false를 반환하고 data/srcId는 건드리지 않는다.
-    bool read(uint8_t &data, uint8_t &srcId)
-    {
-        _processPendingRx();
-        if (_rxCount == 0)
-        {
-            return false;
-        }
-
-        data = _rxFifo[_rxTail];
-        srcId = _rxSrcFifo[_rxTail];
-        // [xxxx xxxx] & [0000 1111] => [0000 xxxx] (Ring Buffer 인덱스 0~15 순환)
-        _rxTail = (_rxTail + 1) & (SWP2P_FIFO_DEPTH - 1);
-        ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
-        {
-            _rxCount--;
-        }
-
-        return true;
-    }
-
-    bool readBad(uint8_t &data, uint8_t &srcId)
-    {
-        _processPendingRx();
-        if (_rxBadCount == 0)
-        {
-            return false;
-        }
-
-        data = _rxBadFifo[_rxBadTail];
-        srcId = _rxBadSrcFifo[_rxBadTail];
-        _rxBadTail = (_rxBadTail + 1) & (SWP2P_FIFO_DEPTH - 1);
-        ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
-        {
-            _rxBadCount--;
-        }
-        return true;
-    }
-
-    // outBuf[i]를 받은 노드가 srcBuf[i]다 (인덱스가 1:1로 대응) — 패킷마다 발신자가 다를 수 있으므로
-    // 데이터 배열만 받고 출처를 버리는 건 허용하지 않는다.
-    uint8_t readBytes(uint8_t *outBuf, uint8_t *srcBuf, uint8_t maxLen)
-    {
-        uint8_t count = 0;
-        while (count < maxLen && available())
-        {
-            read(outBuf[count], srcBuf[count]);
-            count++;
-        }
-        return count;
-    }
-
-    bool peek(uint8_t &data, uint8_t &srcId)
-    {
-        _processPendingRx();
-        if (_rxCount == 0)
-        {
-            return false;
-        }
-        data = _rxFifo[_rxTail];
-        srcId = _rxSrcFifo[_rxTail];
-        return true;
-    }
-
-    void flush()
-    {
-        ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
-        {
-            _rxHead = 0;
-            _rxTail = 0;
-            _rxCount = 0;
-            _rxBadHead = 0;
-            _rxBadTail = 0;
-            _rxBadCount = 0;
-        }
-    }
-
-    bool isSending() const
-    {
-        return GET_FLAG(FLAG_IS_SENDING);
-    }
-
-    bool isBusy() const
-    {
-        return GET_FLAG(FLAG_IS_BUSY);
-    }
-
-    // [버그4 수정] 직전 sendBurst()/send()가 ACK 타임아웃으로 실패했는지 조회.
-    // 읽는 순간 플래그를 자동으로 클리어한다 (다음 전송 결과와 섞이지 않도록).
-    bool isAckFailed()
-    {
-        bool failed = GET_FLAG(FLAG_ACK_FAILED);
-        CLR_FLAG(FLAG_ACK_FAILED);
-        return failed;
-    }
+    bool available();
+    bool badAvailable();
+    bool read(uint8_t &data, uint8_t &srcId);
+    bool readBad(uint8_t &data, uint8_t &srcId);
+    uint8_t readBytes(uint8_t *outBuf, uint8_t *srcBuf, uint8_t maxLen);
+    bool peek(uint8_t &data, uint8_t &srcId);
+    void flush();
+    bool isSending() const;
+    bool isBusy() const;
+    bool isAckFailed();
 
     // 프리셋별 핀 조작은 SWP2PPreset.h의 free 함수로 이동됨. 여기서는 그대로 위임만 한다.
     static inline void _driveDataChunk(uint8_t chunkVal) __attribute__((always_inline))
@@ -577,6 +289,7 @@ class SWP2P : public SWP2PBase
         _rxSrcByte = (header >> 1) & SWP2P_NODE_MASK;
 #if SWP2P_ROUND_ROBIN
         _lastSenderId = _rxSrcByte;
+
 #endif
         _rxDataByte = 0;
         _rxByteIdx = 0;
@@ -619,6 +332,7 @@ class SWP2P : public SWP2PBase
                         SET_FLAG(FLAG_IS_BUSY); // 송신 노드 자신도 즉시 BUSY 플래그 세팅
 #if SWP2P_ROUND_ROBIN
                         _lastSenderId = _nodeId;
+
 #endif
 
                         // 헤더 조립: DEST(6) + SRC(6) + BURST(1) = 13비트, MSB first
@@ -953,6 +667,7 @@ class SWP2P : public SWP2PBase
             _slotCounter = _slotBase;
 #else
             _slotCounter = 0;
+
 #endif
 
             // TX_PENDING(1) 상태면 그대로 유지 — 다음 idle 슬롯 순회에서 자기 차례를 기다림
@@ -991,4 +706,9 @@ class SWP2P : public SWP2PBase
         SWP2P<PRESET_TYPE>::_onAckCapture(); \
     }
 
+
+#include "SWP2Pbuffer.h"
+#include "SWP2Pclock.h"
+#include "SWP2Ptransfer.h"
+#include "SWP2Psetup.h"
 #endif
