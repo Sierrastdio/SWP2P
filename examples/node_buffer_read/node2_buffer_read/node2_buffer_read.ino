@@ -1,4 +1,5 @@
 #include <Arduino.h>
+// To print CRC-failed payloads, enable SWP2P_ENABLE_BAD_FIFO in SWP2Pconfig.h.
 #include <SWP2P.h>
 
 SWP2P<PRESET_W4_D4_D7> p2p(0x02);

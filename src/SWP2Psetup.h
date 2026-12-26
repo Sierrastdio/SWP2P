@@ -17,7 +17,14 @@ inline void SWP2P<PRESET>::begin(bool clkIsOutput, unsigned long clkFreq, unsign
         _txState = 0; // GPIOR1
         _rxState = 0; // GPIOR2
 
-        _isClkMaster = clkIsOutput;
+        if (clkIsOutput)
+        {
+            SET_FLAG(FLAG_IS_CLK_MASTER);
+        }
+        else
+        {
+            CLR_FLAG(FLAG_IS_CLK_MASTER);
+        }
         _ocrArb = _freqToOcr(clkFreq);
         _ocrData = _freqToOcr(dataFreq != 0 ? dataFreq : clkFreq);
 

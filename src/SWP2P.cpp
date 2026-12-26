@@ -24,11 +24,13 @@ volatile uint8_t SWP2PBase::_rxSrcFifo[SWP2P_FIFO_DEPTH]; // [발신자 ID 수�
 volatile uint8_t SWP2PBase::_rxHead = 0;
 volatile uint8_t SWP2PBase::_rxTail = 0;
 volatile uint8_t SWP2PBase::_rxCount = 0;
+#if SWP2P_ENABLE_BAD_FIFO
 volatile uint8_t SWP2PBase::_rxBadFifo[SWP2P_FIFO_DEPTH];
 volatile uint8_t SWP2PBase::_rxBadSrcFifo[SWP2P_FIFO_DEPTH];
 volatile uint8_t SWP2PBase::_rxBadHead = 0;
 volatile uint8_t SWP2PBase::_rxBadTail = 0;
 volatile uint8_t SWP2PBase::_rxBadCount = 0;
+#endif
 
 // _txState -> GPIOR1, _rxState -> GPIOR2 (SWP2P.h의 #define 참고, 별도 정의 불필요)
 uint8_t SWP2PBase::_txDestId = 0;
@@ -50,7 +52,6 @@ uint8_t SWP2PBase::_lastSenderId = 0;
 #endif
 
 // ---- Dynamic Clock Scaling ----
-volatile bool SWP2PBase::_isClkMaster = false;
 uint16_t SWP2PBase::_ocrArb = 0;
 uint16_t SWP2PBase::_ocrData = 0;
 
@@ -80,6 +81,7 @@ void SWP2PBase::_fifoPush(uint8_t val, uint8_t srcId)
     _rxCount++;
 }
 
+#if SWP2P_ENABLE_BAD_FIFO
 void SWP2PBase::_fifoPushBad(uint8_t val, uint8_t srcId)
 {
     if (_rxBadCount >= SWP2P_FIFO_DEPTH)
@@ -91,6 +93,7 @@ void SWP2PBase::_fifoPushBad(uint8_t val, uint8_t srcId)
     _rxBadHead = (_rxBadHead + 1) & (SWP2P_FIFO_DEPTH - 1);
     _rxBadCount++;
 }
+#endif
 
 // ---- ISR 정의는 더 이상 여기 없음 ----
 // 함수 포인터 간접호출 오버헤드를 없애기 위해, 실제 사용하는 PRESET으로

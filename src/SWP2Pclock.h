@@ -55,7 +55,7 @@ inline void SWP2PBase::stopTimer1()
 
 inline void SWP2PBase::_clkGoFast()
 {
-    if (_isClkMaster)
+    if (GET_FLAG(FLAG_IS_CLK_MASTER))
     {
         OCR1A = _ocrData;
         TCNT1 = 0;
@@ -64,7 +64,7 @@ inline void SWP2PBase::_clkGoFast()
 
 inline void SWP2PBase::_clkGoSlow()
 {
-    if (_isClkMaster)
+    if (GET_FLAG(FLAG_IS_CLK_MASTER))
     {
         OCR1A = _ocrArb;
         TCNT1 = 0;

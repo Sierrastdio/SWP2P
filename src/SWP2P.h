@@ -43,13 +43,14 @@ class SWP2PBase
     static volatile uint8_t _rxHead;
     static volatile uint8_t _rxTail;
     static volatile uint8_t _rxCount;
-    // CRC-invalid payloads are kept separately for diagnostics. Queue identity
-    // carries the CRC result, so no per-byte CRC status field is needed.
+#if SWP2P_ENABLE_BAD_FIFO
+    // Optional diagnostic queue for CRC-invalid payloads.
     static volatile uint8_t _rxBadFifo[SWP2P_FIFO_DEPTH];
     static volatile uint8_t _rxBadSrcFifo[SWP2P_FIFO_DEPTH];
     static volatile uint8_t _rxBadHead;
     static volatile uint8_t _rxBadTail;
     static volatile uint8_t _rxBadCount;
+#endif
 
 // _txState/_rxState는 SRAM 대신 GPIOR1/GPIOR2에 직접 상주시킨다.
 #define _txState GPIOR1
@@ -90,7 +91,9 @@ class SWP2PBase
     static volatile uint8_t _rxPendingData[SWP2P_MAX_BURST];
 
     static void _fifoPush(uint8_t val, uint8_t srcId); // [발신자 ID 수정]
+#if SWP2P_ENABLE_BAD_FIFO
     static void _fifoPushBad(uint8_t val, uint8_t srcId);
+#endif
     static void setupTimer1(unsigned long freq);
     static void stopTimer1();
     static uint16_t _freqToOcr(unsigned long freq);
@@ -98,8 +101,7 @@ class SWP2PBase
     // ---- Dynamic Clock Scaling (동적 클럭 가변) ----
     // CLK을 실제로 만드는 건 begin(true, ...)로 초기화된 딱 한 노드의 Timer1(CTC + COM1A0
     // 하드웨어 자동 토글)뿐이다. 나머지 노드는 CLK을 그냥 받아서 따라갈 뿐이라 여기서 아무것도
-    // 할 수 없다 - 그래서 _isClkMaster가 false면 _clkGoFast/_clkGoSlow는 완전한 no-op이어야 한다.
-    static volatile bool _isClkMaster;
+    // 할 수 없다 - 그래서 FLAG_IS_CLK_MASTER가 꺼져 있으면 클럭 전환은 no-op이어야 한다.
     static uint16_t _ocrArb;  // HEADER(슬롯 중재)/ACK 구간용 저속 OCR1A (안전 최우선)
     static uint16_t _ocrData; // DATA(페이로드) 구간용 고속 OCR1A (실측으로 튜닝해서 넣을 값)
 
@@ -142,9 +144,13 @@ class SWP2P : public SWP2PBase
     bool sendBurst(uint8_t destId, SWP2PBuffer<CAP> &buf, uint8_t offset, uint8_t len);
 
     bool available();
+#if SWP2P_ENABLE_BAD_FIFO
     bool badAvailable();
+#endif
     bool read(uint8_t &data, uint8_t &srcId);
+#if SWP2P_ENABLE_BAD_FIFO
     bool readBad(uint8_t &data, uint8_t &srcId);
+#endif
     uint8_t readBytes(uint8_t *outBuf, uint8_t *srcBuf, uint8_t maxLen);
     bool peek(uint8_t &data, uint8_t &srcId);
     void flush();
@@ -253,7 +259,9 @@ class SWP2P : public SWP2PBase
             }
             else
             {
+#if SWP2P_ENABLE_BAD_FIFO
                 _fifoPushBad(_rxPendingData[i], source);
+#endif
             }
         }
 
@@ -281,7 +289,7 @@ class SWP2P : public SWP2PBase
         {
             CLR_FLAG(FLAG_IS_MY_PACKET);
         }
-        if (!addressed && !_isClkMaster)
+        if (!addressed && !GET_FLAG(FLAG_IS_CLK_MASTER))
         {
             _rxState = 0;
             return;
@@ -569,7 +577,7 @@ class SWP2P : public SWP2PBase
                     if (receivedBits >= 6)
                     {
                         uint8_t destId = header >> (receivedBits - 6);
-                        if (destId != _nodeId && destId != SWP2P_BROADCAST && !_isClkMaster)
+                        if (destId != _nodeId && destId != SWP2P_BROADCAST && !GET_FLAG(FLAG_IS_CLK_MASTER))
                         {
                             _rxState = 0;
                         }
@@ -588,7 +596,7 @@ class SWP2P : public SWP2PBase
                     {
                         _rxByteIdx = 0;
                         _rxChunkCount = ARB_CYCLES;
-                        _rxState = _isClkMaster ? 6 : 0;
+                        _rxState = GET_FLAG(FLAG_IS_CLK_MASTER) ? 6 : 0;
                         return;
                     }
                     _rxByteIdx = 0;

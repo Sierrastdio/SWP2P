@@ -6,6 +6,7 @@
 
 
 #include <Arduino.h>
+// To print CRC-failed payloads, enable SWP2P_ENABLE_BAD_FIFO in SWP2Pconfig.h.
 #include "SWP2P.h"
 
 // 4비트 데이터선 규격(D4~D7) 및 Node ID 0x02 설정

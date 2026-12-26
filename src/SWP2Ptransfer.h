@@ -120,12 +120,14 @@ inline bool SWP2P<PRESET>::available()
     return _rxCount > 0;
 }
 
+#if SWP2P_ENABLE_BAD_FIFO
 template <DataPreset PRESET>
 inline bool SWP2P<PRESET>::badAvailable()
 {
     _processPendingRx();
     return _rxBadCount > 0;
 }
+#endif
 
 template <DataPreset PRESET>
 inline bool SWP2P<PRESET>::read(uint8_t &data, uint8_t &srcId)
@@ -145,6 +147,7 @@ inline bool SWP2P<PRESET>::read(uint8_t &data, uint8_t &srcId)
     return true;
 }
 
+#if SWP2P_ENABLE_BAD_FIFO
 template <DataPreset PRESET>
 inline bool SWP2P<PRESET>::readBad(uint8_t &data, uint8_t &srcId)
 {
@@ -162,6 +165,7 @@ inline bool SWP2P<PRESET>::readBad(uint8_t &data, uint8_t &srcId)
     }
     return true;
 }
+#endif
 
 template <DataPreset PRESET>
 inline uint8_t SWP2P<PRESET>::readBytes(uint8_t *outBuf, uint8_t *srcBuf, uint8_t maxLen)
@@ -196,9 +200,11 @@ inline void SWP2P<PRESET>::flush()
         _rxHead = 0;
         _rxTail = 0;
         _rxCount = 0;
+#if SWP2P_ENABLE_BAD_FIFO
         _rxBadHead = 0;
         _rxBadTail = 0;
         _rxBadCount = 0;
+#endif
     }
 }
 

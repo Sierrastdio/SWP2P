@@ -4,6 +4,7 @@
  * -------------------------------------------------------------------------------------------------
  */
 
+// To print CRC-failed payloads, enable SWP2P_ENABLE_BAD_FIFO in SWP2Pconfig.h.
 #include <SWP2P.h>
 
 
