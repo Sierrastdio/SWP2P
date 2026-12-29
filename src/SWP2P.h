@@ -25,12 +25,31 @@
 #include "SWP2Ppreset.h" // DataPreset enum, 프리셋별 핀 조작(_driveFrameChunk 등), WIDTH 관련 상수는 전부 여기로 이동됨
 
 
-// DataPreset enum 및 Arduino 핀아웃 관련 내용은 SWP2PPreset.h로 이동됨
+/* <<<<<<<<<<<<<<<< Tx/Rx 상태 번호 >>>>>>>>>>>>>>>>>
 
-// ---- Tx/Rx 상태 번호 ----
-// Tx: 0 IDLE, 1 PENDING, 2 HEADER, 3 LEN, 4 DATA, 7 WAIT_ACK
-// Rx: 0 IDLE/filtered, 1 packed header, 3 LEN, 4 addressed DATA, 6 clock-master discard, 8 CRC pending
+상태 앞에 붙은 숫자는 '레지스터에 저장되는 값' 이다.
 
+Tx: (GPIOR1)
+    0 IDLE      : 송신중이 아님.
+    1 PENDING   : send(), 또는 sendBurst() 요청을 받았고, 자기 슬롯 차례가 오길 기다림.
+    2 HEADER    : DEST(6bit) + SRC(6bit) + BURST(1bit) 헤더를 전송.
+    3 LEN       : 버스트 프레임의 페이로드 길이를 전송함. 단일 바이트 송신때는 거치지 않음.
+    4 DATA      : 페이로드 데이터를 전송.
+    7 WAIT_ACK  : 페이로드와 CRC 전송을 마치고, ACK를 기다림.
+
+Rx: (GPIOR2)
+    0 IDLE/filtered        : 프레임을 처리하지 않음. 목적지가 다른 프레임을 필터링했거나 수신이 끝난 상태.
+    1 packed header        : 팩킹된 헤더를 받고 있음.
+    3 LEN                  : 길이 정보를 받고 있음.
+    4 addressed DATA       : 주소 지정된 데이터를 받고 있음.
+    6 clock-master discard : 클럭 마스터가 버린 데이터.
+    8 CRC pending          : CRC 검증이 필요한 데이터.
+
+OPTIMIZE:
+    직접 값을 레지스터에 저장시키는것과 레지스터 안의 비트 단위로 상태를 구분하는 것중
+    어느것이 더 빠를지는 모름.
+
+*/
 template <uint8_t CAP>
 class SWP2PBuffer;
 
@@ -213,6 +232,7 @@ class SWP2P : public SWP2PBase
         }
         return crc;
     }
+
     static inline uint8_t _crc8Bits(uint8_t crc, uint16_t value, uint8_t bits)
     {
         while (bits--)
@@ -221,6 +241,7 @@ class SWP2P : public SWP2PBase
         }
         return crc;
     }
+
     static inline uint8_t _crc8Byte(uint8_t crc, uint8_t value)
     {
         return _crc8Bits(crc, value, 8);
